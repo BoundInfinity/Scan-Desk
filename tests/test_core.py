@@ -159,3 +159,347 @@ def test_compile_pdf(tmp_path):
     with open(pdf_output, "rb") as f:
         header = f.read(5)
     assert header == b"%PDF-"
+
+# --- Additional tests to cover core.py edge cases ---
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_list_devices_property_error(mock_co_uninit, mock_co_init, mock_dispatch):
+    # Test list_devices when property lookup raises an exception
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    
+    mock_info = MagicMock()
+    mock_info.Properties.side_effect = Exception("COM Property lookup failed")
+    mock_dm.DeviceInfos = [mock_info]
+    
+    devices = core.list_devices()
+    assert len(devices) == 0
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_list_devices_dispatch_error(mock_co_uninit, mock_co_init, mock_dispatch):
+    # Test list_devices when win32com Dispatch fails
+    mock_dispatch.side_effect = Exception("COM dispatch failed")
+    devices = core.list_devices()
+    assert len(devices) == 0
+
+def test_find_property_exception():
+    # Test find_property when properties object raises exception during iteration
+    mock_props = MagicMock()
+    mock_props.__iter__.side_effect = Exception("Iteration failed")
+    assert core.find_property(mock_props, 100) is None
+
+def test_safe_set_property_exception():
+    # Test safe_set_property when property setter throws exception
+    mock_prop = MagicMock()
+    mock_prop.PropertyID = 100
+    # Make Value assignment raise exception
+    type(mock_prop).Value = property(
+        fget=lambda self: "val",
+        fset=lambda self, val: exec('raise Exception("Write failed")')
+    )
+    
+    assert core.safe_set_property([mock_prop], 100, "new_val") is False
+
+def test_safe_get_property_exception():
+    # Test safe_get_property when property getter throws exception
+    mock_prop = MagicMock()
+    mock_prop.PropertyID = 100
+    # Make Value read raise exception
+    type(mock_prop).Value = property(
+        fget=lambda self: exec('raise Exception("Read failed")')
+    )
+    
+    assert core.safe_get_property([mock_prop], 100, default="fallback") == "fallback"
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_native_returns_none(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Native Scan returns None image
+    mock_dialog = MagicMock()
+    mock_dispatch.return_value = mock_dialog
+    mock_dialog.ShowAcquireImage.return_value = None
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="Scan was cancelled or failed to acquire image."):
+        core.scan_page(output_file, use_native_dialog=True)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_native_generic_error(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Native Scan throws generic exception
+    mock_dialog = MagicMock()
+    mock_dispatch.return_value = mock_dialog
+    mock_dialog.ShowAcquireImage.side_effect = Exception("Generic acquisition error")
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="Native Dialog Scan failed: Generic acquisition error"):
+        core.scan_page(output_file, use_native_dialog=True)
+
+@patch("os.path.exists")
+@patch("os.remove")
+def test_scan_page_delete_failure(mock_remove, mock_exists, tmp_path):
+    # File exists but cannot be deleted
+    mock_exists.return_value = True
+    mock_remove.side_effect = OSError("Permission denied")
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="Could not remove existing file at"):
+        core.scan_page(output_file, use_native_dialog=True)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_no_scanners(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Headless scan with no connected scanner devices
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    mock_dm.DeviceInfos = [] # Empty list of devices
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="No WIA scanning devices found."):
+        core.scan_page(output_file, device_id=None, use_native_dialog=False)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_by_id_not_found(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Headless scan requesting specific device ID which doesn't exist
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_dm.DeviceInfos = [mock_info]
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(ValueError, match="Scanner with ID 'non_existent' not found."):
+        core.scan_page(output_file, device_id="non_existent", use_native_dialog=False)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_by_id_connect_error(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Headless scan ID connects but throws exception
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_info.Connect.side_effect = Exception("Hardware timeout")
+    mock_dm.DeviceInfos = [mock_info]
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="Failed to connect to scanner with ID 'scanner_1': Hardware timeout"):
+        core.scan_page(output_file, device_id="scanner_1", use_native_dialog=False)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_success(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Full programmatic scan path success
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    
+    # Mock scanner device
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_props = MagicMock()
+    mock_props.return_value = MagicMock(Value=1) # WIA Scanner DeviceType
+    mock_info.Properties.side_effect = lambda name: mock_props() if name == "Type" else KeyError()
+    
+    mock_device = MagicMock()
+    mock_info.Connect.return_value = mock_device
+    mock_dm.DeviceInfos = [mock_info]
+    
+    # Mock items (sensors)
+    mock_item = MagicMock()
+    mock_device.Items = MagicMock(Count=1)
+    mock_device.Items.return_value = mock_item
+    mock_device.Items.Count = 1
+    mock_device.Items.return_value = mock_item
+    
+    # Set properties lookup mock
+    mock_intent_prop = MagicMock(PropertyID=core.WIA_IPS_CUR_INTENT)
+    mock_xres_prop = MagicMock(PropertyID=core.WIA_IPS_XRES)
+    mock_yres_prop = MagicMock(PropertyID=core.WIA_IPS_YRES)
+    mock_xstart_prop = MagicMock(PropertyID=core.WIA_IPS_XSTART)
+    mock_ystart_prop = MagicMock(PropertyID=core.WIA_IPS_YSTART)
+    mock_xextent_prop = MagicMock(PropertyID=core.WIA_IPS_XEXTENT)
+    mock_yextent_prop = MagicMock(PropertyID=core.WIA_IPS_YEXTENT)
+    mock_brightness_prop = MagicMock(PropertyID=core.WIA_IPS_BRIGHTNESS)
+    mock_contrast_prop = MagicMock(PropertyID=core.WIA_IPS_CONTRAST)
+    mock_max_h_prop = MagicMock(PropertyID=core.WIA_IPS_MAX_HORIZONTAL_SIZE, Value=8500)
+    mock_max_v_prop = MagicMock(PropertyID=core.WIA_IPS_MAX_VERTICAL_SIZE, Value=11000)
+    
+    mock_item.Properties = [
+        mock_intent_prop, mock_xres_prop, mock_yres_prop,
+        mock_xstart_prop, mock_ystart_prop, mock_xextent_prop, mock_yextent_prop,
+        mock_brightness_prop, mock_contrast_prop, mock_max_h_prop, mock_max_v_prop
+    ]
+    
+    # Mock image transfer and save
+    mock_image = MagicMock()
+    mock_item.Transfer.return_value = mock_image
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    
+    # Call core.scan_page
+    scanned_path = core.scan_page(
+        output_file,
+        device_id="scanner_1",
+        dpi=150,
+        mode="gray",
+        brightness=10,
+        contrast=-5,
+        document_source="feeder",
+        use_native_dialog=False
+    )
+    
+    assert scanned_path == os.path.abspath(output_file)
+    mock_item.Transfer.assert_called_once_with(core.WIA_FORMAT_PNG)
+    mock_image.SaveFile.assert_called_once_with(os.path.abspath(output_file))
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_no_items(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Headless scan where device has no items
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_props = MagicMock()
+    mock_props.return_value = MagicMock(Value=1)
+    mock_info.Properties.side_effect = lambda name: mock_props() if name == "Type" else KeyError()
+    
+    mock_device = MagicMock()
+    mock_device.Items = MagicMock(Count=0)
+    mock_info.Connect.return_value = mock_device
+    mock_dm.DeviceInfos = [mock_info]
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="Connected scanner does not report any scan sources"):
+        core.scan_page(output_file, device_id="scanner_1", use_native_dialog=False)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_com_error(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Headless scan item transfer throws COM error
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_props = MagicMock()
+    mock_props.return_value = MagicMock(Value=1)
+    mock_info.Properties.side_effect = lambda name: mock_props() if name == "Type" else KeyError()
+    
+    mock_device = MagicMock()
+    mock_info.Connect.return_value = mock_device
+    mock_dm.DeviceInfos = [mock_info]
+    
+    mock_item = MagicMock()
+    mock_device.Items = MagicMock(Count=1)
+    mock_device.Items.return_value = mock_item
+    mock_item.Properties = []
+    
+    # COM error raise
+    com_error = pywintypes.com_error(-2147024809, "The parameter is incorrect", None, None)
+    mock_item.Transfer.side_effect = com_error
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="WIA COM Error during silent transfer"):
+        core.scan_page(output_file, device_id="scanner_1", use_native_dialog=False)
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_generic_error(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    # Headless scan item transfer throws general exception
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+    
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_props = MagicMock()
+    mock_props.return_value = MagicMock(Value=1)
+    mock_info.Properties.side_effect = lambda name: mock_props() if name == "Type" else KeyError()
+    
+    mock_device = MagicMock()
+    mock_info.Connect.return_value = mock_device
+    mock_dm.DeviceInfos = [mock_info]
+    
+    mock_item = MagicMock()
+    mock_device.Items = MagicMock(Count=1)
+    mock_device.Items.return_value = mock_item
+    mock_item.Properties = []
+    
+    mock_item.Transfer.side_effect = Exception("USB Disconnect")
+    
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    with pytest.raises(RuntimeError, match="Scan failed: USB Disconnect"):
+        core.scan_page(output_file, device_id="scanner_1", use_native_dialog=False)
+
+# --- compile_pdf edge cases ---
+
+def test_compile_pdf_empty_list():
+    # Empty image list
+    with pytest.raises(ValueError, match="Cannot compile PDF: No images provided."):
+        core.compile_pdf([], "output.pdf")
+
+def test_compile_pdf_rgba_mode_conversion(tmp_path):
+    # Compile with RGBA, LA, P mode images to ensure conversion to RGB works
+    rgba_path = os.path.join(tmp_path, "rgba_test.png")
+    la_path = os.path.join(tmp_path, "la_test.png")
+    p_path = os.path.join(tmp_path, "p_test.png")
+    
+    img_rgba = Image.new("RGBA", (50, 50), color=(255, 0, 0, 128))
+    img_la = Image.new("LA", (50, 50), color=(128, 128))
+    img_p = Image.new("P", (50, 50))
+    
+    img_rgba.save(rgba_path)
+    img_la.save(la_path)
+    img_p.save(p_path)
+    
+    output_pdf = os.path.join(tmp_path, "rgba_output.pdf")
+    core.compile_pdf([rgba_path, la_path, p_path], output_pdf)
+    
+    assert os.path.exists(output_pdf) is True
+
+def test_compile_pdf_creates_parent_dir(tmp_path):
+    # PDF output path in nested directory that doesn't exist yet
+    img_path = os.path.join(tmp_path, "page.png")
+    Image.new("RGB", (10, 10)).save(img_path)
+    
+    nested_pdf_output = os.path.join(tmp_path, "nested_dir", "sub_dir", "output.pdf")
+    core.compile_pdf([img_path], nested_pdf_output)
+    
+    assert os.path.exists(nested_pdf_output) is True
+
+def test_compile_pdf_save_exception(tmp_path):
+    # Test exception thrown during save
+    img_path = os.path.join(tmp_path, "page.png")
+    Image.new("RGB", (10, 10)).save(img_path)
+    
+    # Mock first image save method to raise exception
+    with patch("PIL.Image.Image.save", side_effect=Exception("Disk Full")):
+        with pytest.raises(RuntimeError, match="Failed to generate PDF: Disk Full"):
+            core.compile_pdf([img_path], "output.pdf")
+
+def test_compile_pdf_close_exception(tmp_path):
+    # Test close method throwing exception is handled safely
+    img_path = os.path.join(tmp_path, "page.png")
+    Image.new("RGB", (10, 10)).save(img_path)
+    
+    output_pdf = os.path.join(tmp_path, "output.pdf")
+    
+    with patch("PIL.Image.Image.close", side_effect=Exception("Failed to release lock")):
+        # Should complete successfully without raising close error
+        core.compile_pdf([img_path], output_pdf)
+        assert os.path.exists(output_pdf) is True

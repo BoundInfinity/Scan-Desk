@@ -111,3 +111,77 @@ def test_cli_error_cleanup(mock_remove, mock_exists, mock_scan):
         
     assert excinfo.value.code == 1
     mock_remove.assert_called_once_with(os.path.abspath("temp_scan_page.png"))
+
+# --- Additional tests to cover cli.py edge cases ---
+
+@patch("subprocess.run")
+@patch("os.path.exists")
+def test_cli_webui_app_not_found(mock_exists, mock_run):
+    # App path does not exist, check run_webui raises SystemExit(1)
+    mock_exists.return_value = False
+    with pytest.raises(SystemExit) as excinfo:
+        cli.run_webui()
+    assert excinfo.value.code == 1
+    mock_run.assert_not_called()
+
+@patch("subprocess.run")
+@patch("os.path.exists")
+def test_cli_webui_keyboard_interrupt(mock_exists, mock_run):
+    # Subprocess.run raises KeyboardInterrupt
+    mock_exists.return_value = True
+    mock_run.side_effect = KeyboardInterrupt()
+    
+    # Should not raise exception, just print and exit
+    cli.run_webui()
+
+@patch("subprocess.run")
+@patch("os.path.exists")
+def test_cli_webui_exception(mock_exists, mock_run):
+    # Subprocess.run raises general Exception
+    mock_exists.return_value = True
+    mock_run.side_effect = Exception("Subprocess launch error")
+    
+    # Should not raise exception, just print and exit
+    cli.run_webui()
+
+@patch("scandesk.core.scan_page")
+@patch("os.path.exists")
+def test_cli_main_scan_returns_none(mock_exists, mock_scan):
+    # scan_page returns None or file doesn't exist
+    mock_scan.return_value = None
+    mock_exists.return_value = False
+    
+    with patch("sys.argv", ["scandesk", "--native"]), pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 1
+
+@patch("scandesk.core.scan_page")
+@patch("scandesk.core.compile_pdf")
+@patch("os.path.exists")
+@patch("os.remove")
+def test_cli_main_remove_fails(mock_remove, mock_exists, mock_compile, mock_scan, tmp_path):
+    # Scan completes but temporary file removal fails
+    mock_scan.return_value = os.path.abspath("temp_scan_page.png")
+    mock_exists.return_value = True
+    mock_remove.side_effect = OSError("Access denied")
+    
+    output_pdf = os.path.join(tmp_path, "out.pdf")
+    
+    with patch("sys.argv", ["scandesk", "--native", "--output", output_pdf]):
+        cli.main()
+        
+    mock_remove.assert_called_once()  # Should try to remove but handle OS exception cleanly
+
+@patch("scandesk.core.scan_page")
+@patch("os.path.exists")
+@patch("os.remove")
+def test_cli_main_cleanup_remove_fails(mock_remove, mock_exists, mock_scan):
+    # Scan fails, cleanup attempts remove, but remove fails
+    mock_scan.side_effect = Exception("Hardware issue")
+    mock_exists.return_value = True
+    mock_remove.side_effect = OSError("Access denied")
+    
+    with patch("sys.argv", ["scandesk", "--native"]), pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 1
+    mock_remove.assert_called_once()

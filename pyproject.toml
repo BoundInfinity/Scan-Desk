@@ -24,3 +24,13 @@ scandesk-gui = "scandesk.cli:run_webui"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[dependency-groups]
+dev = [
+    "pytest-cov>=7.1.0",
+]
+
+[tool.coverage.run]
+omit = [
+    "src/scandesk/app.py",
+]
