@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scandesk"
+version = "1.0.0"
+description = "Generic WIA Scan-to-PDF Utility with Streamlit GUI"
+readme = "README.md"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+]
+dependencies = [
+    "pywin32>=306",
+    "Pillow>=10.0.0",
+    "streamlit>=1.30.0",
+]
+
+[project.scripts]
+scandesk = "scandesk.cli:main"
+scandesk-gui = "scandesk.cli:run_webui"
+
+[tool.setuptools.packages.find]
+where = ["src"]

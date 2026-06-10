@@ -1,0 +1,18 @@
+#!/bin/sh
+
+# Find all staged images (Added, Copied, or Modified)
+staged_images=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(png|jpg|jpeg|bmp|tiff)$')
+
+if [ -n "$staged_images" ]; then
+    echo "Checking hook: Stripping metadata from staged images..."
+    for file in $staged_images; do
+        # Ensure the file still exists
+        if [ -f "$file" ]; then
+            # Run the Python script to strip the metadata in-place
+            uv run python scripts/strip_meta.py "$file"
+            # Re-stage the now-cleaned image file
+            git add "$file"
+        fi
+    done
+    echo "Image metadata stripping complete!"
+fi
