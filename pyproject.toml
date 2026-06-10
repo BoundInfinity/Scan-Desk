@@ -34,3 +34,7 @@ dev = [
 omit = [
     "src/scandesk/app.py",
 ]
+
+[tool.coverage.report]
+fail_under = 90
+
