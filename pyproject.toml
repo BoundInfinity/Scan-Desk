@@ -7,7 +7,7 @@ name = "scandesk"
 version = "1.0.0"
 description = "Generic WIA Scan-to-PDF Utility with Streamlit GUI"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: Microsoft :: Windows",
