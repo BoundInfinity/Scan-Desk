@@ -38,8 +38,16 @@ def is_scanner_device(device_type):
     return major_type == WIA_DEVICE_TYPE_SCANNER
 
 # Device Properties
-WIA_DPS_DOCUMENT_HANDLING_SELECT = 3088
+WIA_DPS_HORIZONTAL_BED_SIZE = 3074
+WIA_DPS_VERTICAL_BED_SIZE = 3075
 WIA_DPS_DOCUMENT_HANDLING_STATUS = 3087
+WIA_DPS_DOCUMENT_HANDLING_SELECT = 3088
+
+# WIA Property SubTypes (WiaSubType enum)
+WIA_SUBTYPE_UNSPECIFIED = 0
+WIA_SUBTYPE_RANGE = 1
+WIA_SUBTYPE_LIST = 2
+WIA_SUBTYPE_FLAG = 3
 
 # Item Properties
 WIA_IPS_CUR_INTENT = 6146
@@ -108,19 +116,100 @@ def find_property(properties, prop_id):
         logger.debug("Error iterating properties for ID %s: %s", prop_id, e)
     return None
 
+def _is_number(val):
+    """Return True if val is an int or float (excluding bool)."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+def _clamp_property_value(prop, prop_id, value):
+    """Clamp or snap a value to a WIA property's supported SubType constraints, if exposed."""
+    try:
+        sub_type = getattr(prop, "SubType", WIA_SUBTYPE_UNSPECIFIED)
+    except Exception:
+        return value
+
+    if not isinstance(sub_type, int) or isinstance(sub_type, bool):
+        return value
+
+    if sub_type == WIA_SUBTYPE_RANGE and _is_number(value):
+        try:
+            min_val = prop.SubTypeMin
+            max_val = prop.SubTypeMax
+            step_val = getattr(prop, "SubTypeStep", 1)
+        except Exception:
+            return value
+
+        if _is_number(min_val) and _is_number(max_val) and min_val <= max_val:
+            clamped = max(min_val, min(value, max_val))
+            if _is_number(step_val) and step_val > 1:
+                clamped = min_val + ((clamped - min_val) // step_val) * step_val
+            if isinstance(value, int) and isinstance(clamped, float) and clamped.is_integer():
+                clamped = int(clamped)
+            if clamped != value:
+                logger.warning(
+                    "Value %s for property ID %s is outside supported range [%s, %s]; clamping to %s.",
+                    value, prop_id, min_val, max_val, clamped
+                )
+            return clamped
+
+    elif sub_type == WIA_SUBTYPE_LIST:
+        try:
+            allowed = list(prop.SubTypeValues)
+        except Exception:
+            return value
+
+        if allowed and value not in allowed:
+            if _is_number(value) and all(_is_number(v) for v in allowed):
+                closest = min(allowed, key=lambda v: (abs(v - value), -v))
+                logger.warning(
+                    "Value %s for property ID %s is not in supported values %s; using closest value %s.",
+                    value, prop_id, allowed, closest
+                )
+                return closest
+
+    return value
+
+def get_property_max(properties, prop_id):
+    """Return the maximum supported numeric value for a WIA property, if exposed."""
+    p = find_property(properties, prop_id)
+    if p is None:
+        return None
+    try:
+        sub_type = getattr(p, "SubType", WIA_SUBTYPE_UNSPECIFIED)
+        if not isinstance(sub_type, int) or isinstance(sub_type, bool):
+            return None
+        if sub_type == WIA_SUBTYPE_RANGE:
+            max_val = p.SubTypeMax
+            if _is_number(max_val):
+                return max_val
+        elif sub_type == WIA_SUBTYPE_LIST:
+            allowed = [v for v in p.SubTypeValues if _is_number(v)]
+            if allowed:
+                return max(allowed)
+    except Exception as e:
+        logger.debug("Could not read max constraint for property ID %s: %s", prop_id, e)
+    return None
+
 def safe_set_property(properties, prop_id, value):
-    """Safely set a WIA property by ID, logging warnings if unsupported."""
+    """Safely set a WIA property by ID, clamping to supported bounds and logging warnings if unsupported."""
     try:
         p = find_property(properties, prop_id)
         if p:
-            p.Value = value
-            logger.debug("Successfully set property ID %s to %s", prop_id, value)
+            try:
+                if getattr(p, "IsReadOnly", False) is True:
+                    logger.warning("Property ID %s is read-only; skipping.", prop_id)
+                    return False
+            except Exception:
+                pass
+            target_value = _clamp_property_value(p, prop_id, value)
+            p.Value = target_value
+            logger.debug("Successfully set property ID %s to %s", prop_id, target_value)
             return True
         else:
             logger.warning("Property ID %s is not supported by this scanner driver.", prop_id)
             return False
     except Exception as e:
-        logger.error("Could not set property ID %s to %s: %s", prop_id, value, e, exc_info=True)
+        logger.warning("Could not set property ID %s to %s: %s", prop_id, value, e)
+        logger.debug("Property set error details for ID %s:", prop_id, exc_info=True)
         return False
 
 def safe_get_property(properties, prop_id, default=None):
@@ -264,21 +353,42 @@ def scan_page(
         safe_set_property(props, WIA_IPS_XRES, dpi)
         safe_set_property(props, WIA_IPS_YRES, dpi)
 
-        # Compute scan extent (pixels) to cover the full physical area of the page
-        # WIA_IPS_MAX_HORIZONTAL_SIZE and WIA_IPS_MAX_VERTICAL_SIZE are in thousandths of an inch
-        max_width_inch = safe_get_property(props, WIA_IPS_MAX_HORIZONTAL_SIZE)
-        max_height_inch = safe_get_property(props, WIA_IPS_MAX_VERTICAL_SIZE)
-
-        # Fallback to standard US Letter/A4 size if scanner doesn't report dimensions (in thousandths of an inch)
-        width_in = (max_width_inch / 1000.0) if max_width_inch else 8.5
-        height_in = (max_height_inch / 1000.0) if max_height_inch else 11.7
-
-        width_pixels = int(width_in * dpi)
-        height_pixels = int(height_in * dpi)
-
-        # Apply scan area
+        # Reset scan origin to top-left first so driver maximum extents reflect the full bed
         safe_set_property(props, WIA_IPS_XSTART, 0)
         safe_set_property(props, WIA_IPS_YSTART, 0)
+
+        # Compute scan extent (pixels) to cover the full physical area of the page.
+        # Prefer the driver's reported pixel maximums at the active resolution (SubTypeMax),
+        # falling back to physical bed dimensions (thousandths of an inch) * active DPI.
+        max_x_pixels = get_property_max(props, WIA_IPS_XEXTENT)
+        max_y_pixels = get_property_max(props, WIA_IPS_YEXTENT)
+
+        actual_xres = safe_get_property(props, WIA_IPS_XRES, dpi)
+        actual_yres = safe_get_property(props, WIA_IPS_YRES, dpi)
+        x_dpi = actual_xres if (_is_number(actual_xres) and actual_xres > 0) else dpi
+        y_dpi = actual_yres if (_is_number(actual_yres) and actual_yres > 0) else dpi
+
+        if max_x_pixels is not None:
+            width_pixels = int(max_x_pixels)
+        else:
+            max_width_inch = (
+                safe_get_property(props, WIA_IPS_MAX_HORIZONTAL_SIZE)
+                or safe_get_property(device.Properties, WIA_DPS_HORIZONTAL_BED_SIZE)
+            )
+            width_in = (max_width_inch / 1000.0) if max_width_inch else 8.5
+            width_pixels = int(width_in * x_dpi)
+
+        if max_y_pixels is not None:
+            height_pixels = int(max_y_pixels)
+        else:
+            max_height_inch = (
+                safe_get_property(props, WIA_IPS_MAX_VERTICAL_SIZE)
+                or safe_get_property(device.Properties, WIA_DPS_VERTICAL_BED_SIZE)
+            )
+            height_in = (max_height_inch / 1000.0) if max_height_inch else 11.0
+            height_pixels = int(height_in * y_dpi)
+
+        # Apply scan area
         safe_set_property(props, WIA_IPS_XEXTENT, width_pixels)
         safe_set_property(props, WIA_IPS_YEXTENT, height_pixels)
 

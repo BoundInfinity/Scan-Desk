@@ -204,6 +204,156 @@ def test_safe_set_property_exception():
     
     assert core.safe_set_property([mock_prop], 100, "new_val") is False
 
+def test_safe_set_property_range_clamping():
+    mock_prop = MagicMock()
+    mock_prop.PropertyID = core.WIA_IPS_YEXTENT
+    mock_prop.IsReadOnly = False
+    mock_prop.SubType = core.WIA_SUBTYPE_RANGE
+    mock_prop.SubTypeMin = 1
+    mock_prop.SubTypeMax = 3507
+    mock_prop.SubTypeStep = 1
+
+    # Above max clamps to SubTypeMax
+    assert core.safe_set_property([mock_prop], core.WIA_IPS_YEXTENT, 3510) is True
+    assert mock_prop.Value == 3507
+
+    # Below min clamps to SubTypeMin
+    assert core.safe_set_property([mock_prop], core.WIA_IPS_YEXTENT, 0) is True
+    assert mock_prop.Value == 1
+
+    # Step alignment
+    mock_prop.SubTypeMin = 0
+    mock_prop.SubTypeMax = 100
+    mock_prop.SubTypeStep = 10
+    assert core.safe_set_property([mock_prop], core.WIA_IPS_YEXTENT, 77) is True
+    assert mock_prop.Value == 70
+
+def test_safe_set_property_list_snapping():
+    mock_prop = MagicMock()
+    mock_prop.PropertyID = core.WIA_IPS_XRES
+    mock_prop.IsReadOnly = False
+    mock_prop.SubType = core.WIA_SUBTYPE_LIST
+    mock_prop.SubTypeValues = [75, 100, 150, 200, 300, 600]
+
+    # Unsupported 1200 DPI snaps to closest supported (600)
+    assert core.safe_set_property([mock_prop], core.WIA_IPS_XRES, 1200) is True
+    assert mock_prop.Value == 600
+
+    # Supported value stays unchanged
+    assert core.safe_set_property([mock_prop], core.WIA_IPS_XRES, 300) is True
+    assert mock_prop.Value == 300
+
+def test_safe_set_property_read_only():
+    mock_prop = MagicMock()
+    mock_prop.PropertyID = 100
+    mock_prop.IsReadOnly = True
+    assert core.safe_set_property([mock_prop], 100, 42) is False
+
+def test_get_property_max():
+    range_prop = MagicMock(
+        PropertyID=core.WIA_IPS_YEXTENT,
+        SubType=core.WIA_SUBTYPE_RANGE,
+        SubTypeMax=3507
+    )
+    list_prop = MagicMock(
+        PropertyID=core.WIA_IPS_XRES,
+        SubType=core.WIA_SUBTYPE_LIST,
+        SubTypeValues=[75, 150, 300, 600]
+    )
+    unspec_prop = MagicMock(
+        PropertyID=999,
+        SubType=core.WIA_SUBTYPE_UNSPECIFIED
+    )
+    props = [range_prop, list_prop, unspec_prop]
+
+    assert core.get_property_max(props, core.WIA_IPS_YEXTENT) == 3507
+    assert core.get_property_max(props, core.WIA_IPS_XRES) == 600
+    assert core.get_property_max(props, 999) is None
+    assert core.get_property_max(props, 12345) is None
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_uses_subtype_max_and_clamps_dpi(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    """Simulate a scanner driver without WIA 2.0 max size properties."""
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+
+    mock_info = MagicMock()
+    mock_info.DeviceID = "scanner_1"
+    mock_device = MagicMock()
+    mock_device.Properties = []
+    mock_info.Connect.return_value = mock_device
+    mock_dm.DeviceInfos = [mock_info]
+
+    mock_item = MagicMock()
+    mock_device.Items = MagicMock(Count=1)
+    mock_device.Items.return_value = mock_item
+
+    mock_intent = MagicMock(PropertyID=core.WIA_IPS_CUR_INTENT, IsReadOnly=False, SubType=core.WIA_SUBTYPE_FLAG)
+    mock_xres = MagicMock(PropertyID=core.WIA_IPS_XRES, IsReadOnly=False, SubType=core.WIA_SUBTYPE_LIST, SubTypeValues=[75, 150, 300, 600])
+    mock_yres = MagicMock(PropertyID=core.WIA_IPS_YRES, IsReadOnly=False, SubType=core.WIA_SUBTYPE_LIST, SubTypeValues=[75, 150, 300, 600])
+    mock_xstart = MagicMock(PropertyID=core.WIA_IPS_XSTART, IsReadOnly=False, SubType=core.WIA_SUBTYPE_RANGE, SubTypeMin=0, SubTypeMax=5000, SubTypeStep=1)
+    mock_ystart = MagicMock(PropertyID=core.WIA_IPS_YSTART, IsReadOnly=False, SubType=core.WIA_SUBTYPE_RANGE, SubTypeMin=0, SubTypeMax=7000, SubTypeStep=1)
+    mock_xextent = MagicMock(PropertyID=core.WIA_IPS_XEXTENT, IsReadOnly=False, SubType=core.WIA_SUBTYPE_RANGE, SubTypeMin=1, SubTypeMax=5096, SubTypeStep=1)
+    mock_yextent = MagicMock(PropertyID=core.WIA_IPS_YEXTENT, IsReadOnly=False, SubType=core.WIA_SUBTYPE_RANGE, SubTypeMin=1, SubTypeMax=7014, SubTypeStep=1)
+
+    mock_item.Properties = [
+        mock_intent, mock_xres, mock_yres,
+        mock_xstart, mock_ystart, mock_xextent, mock_yextent
+    ]
+
+    mock_image = MagicMock()
+    mock_item.Transfer.return_value = mock_image
+
+    output_file = os.path.join(tmp_path, "test_scan.png")
+    core.scan_page(output_file, device_id="scanner_1", dpi=1200, mode="color", use_native_dialog=False)
+
+    # DPI 1200 clamped to scanner's max 600, and extents set to exact SubTypeMax values
+    assert mock_xres.Value == 600
+    assert mock_yres.Value == 600
+    assert mock_xstart.Value == 0
+    assert mock_ystart.Value == 0
+    assert mock_xextent.Value == 5096
+    assert mock_yextent.Value == 7014
+
+@patch("win32com.client.Dispatch")
+@patch("pythoncom.CoInitialize")
+@patch("pythoncom.CoUninitialize")
+def test_scan_page_headless_uses_device_bed_size_fallback(mock_co_uninit, mock_co_init, mock_dispatch, tmp_path):
+    """Fallback to WIA 1.0 device bed size properties when SubTypeMax and WIA 2.0 max size are absent."""
+    mock_dm = MagicMock()
+    mock_dispatch.return_value = mock_dm
+
+    mock_info = MagicMock()
+    mock_info.DeviceID = "wia1_scanner"
+    mock_device = MagicMock()
+    mock_device.Properties = [
+        MagicMock(PropertyID=core.WIA_DPS_HORIZONTAL_BED_SIZE, Value=8500),
+        MagicMock(PropertyID=core.WIA_DPS_VERTICAL_BED_SIZE, Value=11690),
+    ]
+    mock_info.Connect.return_value = mock_device
+    mock_dm.DeviceInfos = [mock_info]
+
+    mock_item = MagicMock()
+    mock_device.Items = MagicMock(Count=1)
+    mock_device.Items.return_value = mock_item
+
+    mock_xres = MagicMock(PropertyID=core.WIA_IPS_XRES)
+    mock_yres = MagicMock(PropertyID=core.WIA_IPS_YRES)
+    mock_xextent = MagicMock(PropertyID=core.WIA_IPS_XEXTENT)
+    mock_yextent = MagicMock(PropertyID=core.WIA_IPS_YEXTENT)
+    mock_item.Properties = [mock_xres, mock_yres, mock_xextent, mock_yextent]
+
+    mock_image = MagicMock()
+    mock_item.Transfer.return_value = mock_image
+
+    output_file = os.path.join(tmp_path, "wia1_scan.png")
+    core.scan_page(output_file, device_id="wia1_scanner", dpi=300, use_native_dialog=False)
+
+    assert mock_xextent.Value == 2550
+    assert mock_yextent.Value == 3507
+
 def test_safe_get_property_exception():
     # Test safe_get_property when property getter throws exception
     mock_prop = MagicMock()
