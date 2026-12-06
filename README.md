@@ -37,7 +37,7 @@ Scan-Desk/
 To run this application, your system must meet the following requirements:
 
 1. **Operating System**: **Windows** (Windows 10/11) is required. The scanning backend relies on the **Windows Image Acquisition (WIA)** API via COM interfaces.
-2. **Python**: **Python 3.10 or higher** installed.
+2. **Python**: **Python 3.12 or higher** installed.
 3. **Hardware / Drivers**: A WIA-compatible scanner (flatbed or document feeder) must be plugged in, powered on, and correctly recognized by Windows.
 4. **Project Dependencies**: 
    - `pywin32` (Windows API integration)
@@ -84,6 +84,8 @@ uv sync
 Launch the local Streamlit dashboard (default browser interface at `http://localhost:8501`):
 ```powershell
 uv run scandesk-gui
+# or:
+uv run scandesk --webui
 ```
 
 ### 3. Run via Command-line Interface (CLI)
@@ -123,24 +125,52 @@ git config core.hooksPath .githooks
 
 ---
 
+## 🐍 Running with `pip` / `venv` (Alternative)
+
+If you prefer not to use `uv`, you can run ScanDesk with Python's built-in `venv` and `pip`:
+
+1. **Create and activate a virtual environment**:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+
+2. **Install the package (editable mode)**:
+   ```powershell
+   pip install -e .
+   ```
+   *(Alternatively, install raw dependencies via `pip install -r requirements.txt`.)*
+
+3. **Run the Web UI or CLI**:
+   ```powershell
+   # Start the Streamlit Web UI (http://localhost:8501)
+   scandesk-gui
+
+   # Or run CLI commands
+   scandesk --list
+   scandesk --native --output scan_output.pdf
+   ```
+
+---
+
 ## 🧩 Component Overview
 
 ScanDesk is divided into three distinct layers:
 
 ### 1. The Core Backend (`core.py`)
-Located in [core.py](src/scandesk/core.py), this acts as the hardware-interaction layer:
+Located in [src/scandesk/core.py](src/scandesk/core.py), this acts as the hardware-interaction layer:
 * **WIA COM API Dispatcher**: Uses `win32com.client` to interface with the Windows `WIA.DeviceManager`.
 * **Scanner Discovery**: Queries and retrieves all connected scanner device metadata.
 * **Property Configurations**: Programmatically adjusts properties on the scanner hardware, such as DPI (resolution), Color Intent, feeder vs. flatbed sources, brightness, and contrast.
 * **PDF Compiler**: Takes a list of page images (PNG/BMP), handles transparent/RGBA to RGB conversions, and writes them into a unified PDF at the original DPI scaling.
 
 ### 2. The Command-line Interface (`cli.py`)
-Located in [cli.py](src/scandesk/cli.py), this coordinates direct invocation parameters:
+Located in [src/scandesk/cli.py](src/scandesk/cli.py), this coordinates direct invocation parameters:
 * **CLI Parser**: Leverages Python's standard `argparse` to handle scanning parameters (`--list`, `--native`, `--silent`, `--webui`, `--dpi`, `--mode`, `--source`, etc.).
 * **Process Launcher**: Starts the Web UI subprocess using the active Python interpreter, preventing path resolution/trampoline errors on Windows environments.
 
 ### 3. The Web UI (`app.py`)
-Located in [app.py](src/scandesk/app.py), this provides a modern Streamlit interface:
+Located in [src/scandesk/app.py](src/scandesk/app.py), this provides a modern Streamlit interface:
 * **Controls Sidebar**: Hosts selectors for scanner hardware, DPI resolution, color modes, document source, and advanced brightness/contrast adjustments.
 * **Live Gallery Viewer**: Allows visual management of scanned sheets. Users can reorder pages using movement buttons (`◀` / `▶`), rotate misaligned pages by 90-degree increments (`↺` / `↻`), or delete bad sheets.
 * **Export Engine**: Builds a real-time preview document and lets the user download the combined file via a standard browser file downloader.
